@@ -161,6 +161,17 @@ def agregar(d, chaves):
     return a
 
 
+def totais_detalhamento(d):
+    """Totais do recorte e margem ponderada apenas sobre itens com custo válido."""
+    faturamento = d["Valor total"].sum()
+    quantidade = d["Quantidade"].sum()
+    com_custo = d.loc[d["Custo informado"].fillna(False)]
+    receita_com_custo = com_custo["Valor total"].sum()
+    margem = com_custo["Margem estimada"].sum(min_count=1)
+    margem_pct = 100 * margem / receita_com_custo if receita_com_custo != 0 and pd.notna(margem) else None
+    return faturamento, quantidade, margem_pct
+
+
 def render_inteligencia(st, go, px, pasta, normalizar_documento, documentos_no_nome,
                          vincular_clientes, cadastro, vendas_historicas, ano_padrao):
     st.header("Detalhamento e Inteligência Comercial")
@@ -188,6 +199,18 @@ def render_inteligencia(st, go, px, pasta, normalizar_documento, documentos_no_n
         return
     def br(v):
         return "—" if pd.isna(v) else f"R$ {v:,.2f}".replace(",","@").replace(".",",").replace("@",".")
+    def mostrar_totais(sub):
+        fat, qtd, margem_pct = totais_detalhamento(sub)
+        qtd_br = f"{qtd:,.2f}".replace(",","@").replace(".",",").replace("@",".")
+        if qtd_br.endswith(",00"):
+            qtd_br = qtd_br[:-3]
+        margem_br = "—" if margem_pct is None or pd.isna(margem_pct) else f"{margem_pct:.2f}%".replace(".",",")
+        col_fat, col_qtd, col_margem = st.columns(3)
+        col_fat.metric("Faturamento total", br(fat))
+        col_qtd.metric("Quantidade total", qtd_br)
+        col_margem.metric("Margem média estimada", margem_br)
+        st.caption("Margem ponderada pelo faturamento dos itens com custo informado.")
+
     st.warning("Margem estimada com o custo atual do cadastro, não com o custo histórico da venda. Itens sem custo positivo ficam fora do cálculo de margem; a cobertura é exibida na tabela.")
     k = st.columns(4)
     k[0].metric("Faturamento detalhado",br(f["Valor total"].sum()))
@@ -215,15 +238,18 @@ def render_inteligencia(st, go, px, pasta, normalizar_documento, documentos_no_n
         cli = st.selectbox("Selecione o cliente",sorted(clientes,key=lambda x:clientes[x].casefold()),format_func=clientes.get,key="ic_cli")
         sub = f[f.CLIENTE_ID.eq(cli)]
         st.subheader("Produtos comprados")
+        mostrar_totais(sub)
         tabela(agregar(sub,["PROD_ID","Produto análise"]).rename(columns={"PROD_ID":"Código","Produto análise":"Produto"}),["Código","Produto"],"ic_cliente_produtos")
     with tab_p:
         prod = st.selectbox("Selecione o produto",prod_op,format_func=lambda x:f"{produtos[x]} · {x}",key="ic_prod")
         sub = f[f.PROD_ID.eq(prod)]
         st.subheader("Clientes que compraram")
+        mostrar_totais(sub)
         tabela(agregar(sub,["Cliente análise"]).rename(columns={"Cliente análise":"Cliente"}),["Cliente"],"ic_produto_clientes")
     with tab_m:
         prodm = st.selectbox("Selecione o produto para mapear",prod_op,format_func=lambda x:f"{produtos[x]} · {x}",key="ic_prod_mapa")
         sub = f[f.PROD_ID.eq(prodm)]
+        mostrar_totais(sub)
         metrica = st.radio("Indicador do mapa",["Faturamento","Quantidade"],horizontal=True,key="ic_ind_mapa")
         uf = agregar(sub,["UF","Região"])
         total = uf[metrica].sum()
