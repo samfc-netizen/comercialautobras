@@ -134,30 +134,30 @@
   },
   {
     "mes":"2026-08",
-    "faturamento":1132353.1200000001,
-    "custo":740946.73,
-    "margem_bruta":391406.39,
-    "margem_pct":34.57
+    "faturamento":1137647.78,
+    "custo":743675.8100000001,
+    "margem_bruta":393971.97,
+    "margem_pct":34.63
   },
   {
     "mes":"2026-09",
-    "faturamento":1330548.25,
-    "custo":863485.25,
-    "margem_bruta":467063.0,
-    "margem_pct":35.1
+    "faturamento":1332380.96,
+    "custo":863969.05,
+    "margem_bruta":468411.91,
+    "margem_pct":35.16
   },
   {
     "mes":"2026-10",
-    "faturamento":978480.49,
-    "custo":614144.9300000001,
-    "margem_bruta":364335.56,
-    "margem_pct":37.23
+    "faturamento":981146.74,
+    "custo":614887.5699999999,
+    "margem_bruta":366259.17,
+    "margem_pct":37.33
   },
   {
     "mes":"2026-11",
-    "faturamento":876711.99,
-    "custo":579948.48,
-    "margem_bruta":296763.51,
-    "margem_pct":33.85
+    "faturamento":880423.8199999999,
+    "custo":581442.14,
+    "margem_bruta":298981.68,
+    "margem_pct":33.96
   }
 ]

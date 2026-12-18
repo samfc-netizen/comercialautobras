@@ -1,5 +1,5 @@
 {
-  "atualizado_utc": "2026-12-18T15:24:13.116079+00:00",
+  "atualizado_utc": "2026-12-18T15:32:45.188739+00:00",
   "fontes_vendas": [
     "base.xlsx",
     "AGOSTO 2026.xlsx",
@@ -65,5 +65,5 @@
     "resumo_mensal.json",
     "vendas_diarias.csv"
   ],
-  "regra": "Vendas: competência mensal substitui histórico, duplicidades exatas removidas; produtos são base separada."
+  "regra": "Vendas: competência mensal substitui histórico, duplicidades históricas removidas antes da vinculação; pedidos mensais distintos preservados; vínculo prioritário por CPF/CNPJ, nome exato único na ausência de documento; produtos são base separada."
 }

@@ -463,18 +463,67 @@ def localizar_arquivo_cadastro_clientes(pasta: Path) -> Path | None:
     return sorted(candidatos, key=lambda x: x.name)[0] if candidatos else None
 
 
+def normalizar_documento(v) -> str:
+    """Documento completo, sem pontuação. Não confunde outros números com CPF/CNPJ."""
+    if v is None or pd.isna(v):
+        return ""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if int(v) != v:
+            return ""
+        v = str(int(v))
+    s = str(v).strip()
+    if not re.fullmatch(r"[0-9. /-]+", s):
+        return ""
+    digitos = re.sub(r"[^0-9]", "", s)
+    if len(digitos) not in (11, 14) or len(set(digitos)) == 1:
+        return ""
+    return digitos
+
+
+def documentos_no_nome(v):
+    """Só extrai documento completo no início/fim do nome, com dígitos verificadores válidos."""
+    s = "" if v is None or pd.isna(v) else str(v).strip()
+    padrao = r"(?<![0-9])(?:[0-9]{14}|[0-9]{11}|[0-9]{2}\.[0-9]{3}\.[0-9]{3}/[0-9]{4}-[0-9]{2}|[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2})(?![0-9])"
+    saida = set()
+    for m in re.finditer(padrao, s):
+        if m.start() != 0 and m.end() != len(s):
+            continue
+        doc = normalizar_documento(m.group())
+        if not doc:
+            continue
+        nums = [int(x) for x in doc]
+        if len(doc) == 11:
+            valido = all((sum(a*b for a,b in zip(nums[:n], range(n+1,1,-1)))*10)%11%10 == nums[n] for n in (9,10))
+        else:
+            pesos = ([5,4,3,2,9,8,7,6,5,4,3,2], [6,5,4,3,2,9,8,7,6,5,4,3,2])
+            restos = [sum(a*b for a,b in zip(nums,w))%11 for w in pesos]
+            valido = all((0 if r < 2 else 11-r) == nums[12+i] for i,r in enumerate(restos))
+        if valido:
+            saida.add(doc)
+    return saida
+
+
+def chave_nome_cliente(v):
+    # Não usa aproximação fonética, substring ou distância de edição.
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9]+", " ", normalize_text_key(v))).strip()
+
+
+def colunas_documento(df):
+    aceitos = {"CPF", "CNPJ", "CPF CNPJ", "CNPJ CPF", "DOCUMENTO", "DOCUMENTO CLIENTE",
+               "CPF CNPJ CLIENTE", "CPF DO CLIENTE", "CNPJ DO CLIENTE", "CPF CLIENTE", "CNPJ CLIENTE"}
+    return [c for c in df.columns if chave_nome_cliente(c) in aceitos]
+
+
 def carregar_cadastro_clientes_externo(pasta: Path) -> pd.DataFrame:
-    """Lê o cadastro externo. Aceita arquivo CADASTRO DE CLIENTES.xlsx ou equivalente."""
+    """Mantém todos os candidatos: nunca escolhe arbitrariamente o primeiro homônimo."""
+    campos = ["RAZAO_SOCIAL","NOME_FANTASIA","UF_CAD","LOCALIZACAO_CAD","BAIRRO_CAD","CLASSIFICACAO_CAD","DOCS","DOCS_DECLARADOS","IDENTIDADE","CONFLITO_DOC"]
     arq = localizar_arquivo_cadastro_clientes(pasta)
     if arq is None:
-        return pd.DataFrame(columns=["CLIENTE_KEY", "UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD", "CLASSIFICACAO_CAD", "ORIGEM_MATCH"])
-
-    # O relatório exportado possui uma linha de título antes do cabeçalho real.
-    tentativas = [1, 0]
+        return pd.DataFrame(columns=campos)
     d = None
-    for header in tentativas:
+    for header in (1, 0):
         try:
-            teste = pd.read_excel(arq, header=header)
+            teste = pd.read_excel(arq, header=header, dtype=object)
             teste.columns = [normalize_col(c) for c in teste.columns]
             if "Nome/Razão social" in teste.columns or "Nome/Razao social" in teste.columns:
                 d = teste
@@ -482,62 +531,123 @@ def carregar_cadastro_clientes_externo(pasta: Path) -> pd.DataFrame:
         except Exception:
             pass
     if d is None:
-        return pd.DataFrame(columns=["CLIENTE_KEY", "UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD", "CLASSIFICACAO_CAD", "ORIGEM_MATCH"])
-
+        return pd.DataFrame(columns=campos)
     nome_col = "Nome/Razão social" if "Nome/Razão social" in d.columns else "Nome/Razao social"
-    fantasia_col = None
-    for candidato in ["Nome/Nome Fantasia", "Nome Fantasia", "Nome fantasia"]:
-        if candidato in d.columns:
-            fantasia_col = candidato
-            break
+    fantasia_col = next((c for c in ("Nome/Nome Fantasia","Nome Fantasia","Nome fantasia") if c in d.columns), None)
+    docs_cols = colunas_documento(d)
+    linhas = []
+    for _, r in d.iterrows():
+        def limpa(v):
+            if pd.isna(v): return ""
+            v = str(v).strip()
+            return "" if re.fullmatch(r"[-–—_\s]+", v) else v
+        razao = limpa(r[nome_col])
+        fantasia = limpa(r.get(fantasia_col, ""))
+        declarados = {normalizar_documento(r[c]) for c in docs_cols} - {""}
+        embutidos = documentos_no_nome(razao) | documentos_no_nome(fantasia)
+        docs = declarados | embutidos
+        if not (razao or fantasia or docs):
+            continue
+        conflito = any(len({x for x in docs if len(x)==n}) > 1 for n in (11,14))
+        # CNPJ define a empresa; CPF embutido pode identificar o titular de um MEI.
+        principal = sorted(x for x in declarados if len(x)==14) or sorted(declarados) or sorted(docs)
+        atributos = [limpa(r.get(c,"")) for c in ("Estado","Cidade","Bairro","CATEGORIA")]
+        identidade = ("DOC", principal[0]) if principal else ("NOME", chave_nome_cliente(razao), chave_nome_cliente(fantasia), *map(chave_nome_cliente, atributos))
+        linhas.append([razao,fantasia,*atributos[:3],classificar_cliente(atributos[3]),tuple(sorted(docs)),tuple(sorted(declarados)),identidade,conflito])
+    return pd.DataFrame(linhas, columns=campos)
 
-    # Mantém os dois identificadores do cadastro. A Razão Social é sempre a chave prioritária;
-    # o Nome Fantasia funciona somente como fallback quando a venda não encontra a Razão Social.
-    for origem in [nome_col, "Estado", "Cidade", "Bairro", "CATEGORIA"]:
-        if origem not in d.columns:
-            d[origem] = ""
-    if fantasia_col is None:
-        fantasia_col = "__NOME_FANTASIA__"
-        d[fantasia_col] = ""
 
-    cad = pd.DataFrame({
-        "RAZAO_SOCIAL": d[nome_col],
-        "NOME_FANTASIA": d[fantasia_col],
-        "UF_CAD": d["Estado"],
-        "LOCALIZACAO_CAD": d["Cidade"],
-        "BAIRRO_CAD": d["Bairro"],
-        "CLASSIFICACAO_CAD": d["CATEGORIA"],
-    })
-
-    for c in ["UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD"]:
-        cad[c] = cad[c].fillna("").astype(str).str.strip()
-        cad.loc[cad[c].apply(lambda x: bool(re.fullmatch(r"[-–—_\s]+", x)) if x else False), c] = ""
-    cad["CLASSIFICACAO_CAD"] = cad["CLASSIFICACAO_CAD"].apply(classificar_cliente)
-
-    # Cria um índice único de aliases. Razão Social recebe prioridade 0 e Nome Fantasia prioridade 1.
-    # Assim, se um texto existir simultaneamente como razão social e fantasia de cadastros distintos,
-    # prevalece a correspondência exata pela Razão Social.
-    razao = cad[["RAZAO_SOCIAL", "UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD", "CLASSIFICACAO_CAD"]].copy()
-    razao["CLIENTE_KEY"] = razao["RAZAO_SOCIAL"].apply(normalize_text_key)
-    razao["ORIGEM_MATCH"] = "RAZÃO SOCIAL"
-    razao["PRIORIDADE_MATCH"] = 0
-
-    fantasia = cad[["NOME_FANTASIA", "UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD", "CLASSIFICACAO_CAD"]].copy()
-    fantasia["CLIENTE_KEY"] = fantasia["NOME_FANTASIA"].apply(normalize_text_key)
-    fantasia["ORIGEM_MATCH"] = "NOME FANTASIA"
-    fantasia["PRIORIDADE_MATCH"] = 1
-
-    aliases = pd.concat([
-        razao[["CLIENTE_KEY", "UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD", "CLASSIFICACAO_CAD", "ORIGEM_MATCH", "PRIORIDADE_MATCH"]],
-        fantasia[["CLIENTE_KEY", "UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD", "CLASSIFICACAO_CAD", "ORIGEM_MATCH", "PRIORIDADE_MATCH"]],
-    ], ignore_index=True)
-
-    aliases = (
-        aliases[aliases["CLIENTE_KEY"] != ""]
-        .sort_values(["PRIORIDADE_MATCH"], kind="stable")
-        .drop_duplicates(subset=["CLIENTE_KEY"], keep="first")
-    )
-    return aliases[["CLIENTE_KEY", "UF_CAD", "LOCALIZACAO_CAD", "BAIRRO_CAD", "CLASSIFICACAO_CAD", "ORIGEM_MATCH"]]
+def vincular_clientes(vendas, cadastro, historico=False):
+    """Vinculação muitos-para-um sem merge que multiplique ou descarte vendas."""
+    d = vendas.copy()
+    campos = {"UF":"UF_CAD","LOCALIZAÇÃO":"LOCALIZACAO_CAD","BAIRRO":"BAIRRO_CAD","CLASSIFICAÇÃO":"CLASSIFICACAO_CAD"}
+    registros = cadastro.to_dict("records")
+    por_doc, por_nome, por_identidade = {}, {}, {}
+    for i,r in enumerate(registros):
+        por_identidade.setdefault(r["IDENTIDADE"], set()).add(i)
+        for doc in r["DOCS"]:
+            por_doc.setdefault(doc,set()).add(i)
+        for nome in {chave_nome_cliente(r["RAZAO_SOCIAL"]),chave_nome_cliente(r["NOME_FANTASIA"])} - {""}:
+            por_nome.setdefault(nome,set()).add(i)
+    docs_cols = colunas_documento(d)
+    resultados = []
+    for _,r in d.iterrows():
+        nome = chave_nome_cliente(r["Cliente"])
+        declarados = {normalizar_documento(r[c]) for c in docs_cols} - {""}
+        embutidos = documentos_no_nome(r["Cliente"])
+        docs = declarados | embutidos
+        candidatos = set()
+        origem = ""
+        motivo = ""
+        if any(len({x for x in docs if len(x)==n}) > 1 for n in (11,14)):
+            motivo = "DOCUMENTOS DIVERGENTES NA VENDA"
+        elif docs:
+            listas = [por_doc.get(x,set()) for x in docs]
+            identidades = [{registros[i]["IDENTIDADE"] for i in ls} for ls in listas]
+            if all(identidades):
+                comuns = set.intersection(*identidades)
+                if len(comuns)==1:
+                    candidatos = por_identidade[next(iter(comuns))]
+                    origem = "CPF/CNPJ"
+                elif comuns:
+                    # Mesmo documento associado a mais de uma identidade (ex.: titular MEI).
+                    # Nome exato só pode desempatar dentro dos candidatos do próprio documento.
+                    ids_nome = {registros[i]["IDENTIDADE"] for i in por_nome.get(nome,set())}
+                    restritos = comuns & ids_nome
+                    if len(restritos)==1:
+                        candidatos = por_identidade[next(iter(restritos))]
+                        origem = "CPF/CNPJ"
+                    else:
+                        motivo = "DOCUMENTO AMBÍGUO OU DIVERGENTE"
+                else:
+                    motivo = "DOCUMENTO AMBÍGUO OU DIVERGENTE"
+            else:
+                # Documento informado não localizado: não mascarar a divergência com nome.
+                motivo = "DOCUMENTO NÃO LOCALIZADO"
+        elif any(pd.notna(r[c]) and str(r[c]).strip() not in ("","-","---") for c in docs_cols):
+            motivo = "DOCUMENTO INVÁLIDO NA VENDA"
+        else:
+            ls = por_nome.get(nome,set())
+            ids = {registros[i]["IDENTIDADE"] for i in ls}
+            if len(ids)==1:
+                candidatos = por_identidade[next(iter(ids))]
+                origem = "NOME EXATO"
+            elif len(ids)>1:
+                motivo = "NOME AMBÍGUO"
+            else:
+                motivo = "NOME NÃO LOCALIZADO"
+        valores = {}
+        if candidatos and any(registros[i]["CONFLITO_DOC"] for i in candidatos):
+            candidatos = set()
+            motivo = "DOCUMENTOS DIVERGENTES NO CADASTRO"
+        if candidatos:
+            divergentes = []
+            for destino, campo in campos.items():
+                opcoes = {}
+                for i in sorted(candidatos):
+                    v = registros[i][campo]
+                    if destino == "CLASSIFICAÇÃO":
+                        v = normalizar_classificacao_cliente(v)
+                    if v and v != "SEM CLASSIFICAÇÃO":
+                        opcoes.setdefault(chave_nome_cliente(v),v)
+                if len(opcoes)==1: valores[destino] = next(iter(opcoes.values()))
+                elif len(opcoes)>1: divergentes.append(destino)
+            if divergentes:
+                motivo = "DIVERGÊNCIA CADASTRAL: " + ", ".join(divergentes)
+        resultado = {"CADASTRO_ENCONTRADO":bool(candidatos),"ORIGEM_MATCH":origem if candidatos else "", "MOTIVO_PENDENCIA":motivo}
+        for destino in campos:
+            anterior = r.get(destino,"") if historico else ""
+            if pd.isna(anterior): anterior = ""
+            anterior = str(anterior).strip()
+            # Histórico mantém informações originais não vazias; cadastro completa lacunas.
+            if destino == "CLASSIFICAÇÃO" and classificar_cliente(anterior)=="SEM CLASSIFICAÇÃO":
+                anterior = ""
+            resultado[destino] = anterior or valores.get(destino,"")
+        resultado["CLASSIFICAÇÃO"] = classificar_cliente(resultado["CLASSIFICAÇÃO"])
+        resultados.append(resultado)
+    for c in [*campos,"CADASTRO_ENCONTRADO","ORIGEM_MATCH","MOTIVO_PENDENCIA"]:
+        d[c] = [r[c] for r in resultados]
+    return d
 
 
 def identificar_mes_ano_arquivo(nome: str):
@@ -588,16 +698,12 @@ def carregar_vendas_mensais(pasta: Path, cadastro: pd.DataFrame):
         d["Valor total"] = d["Valor"].apply(parse_brl_number)
         d["Valor custo"] = d["Valor custo"].apply(parse_brl_number)
         d["Cliente"] = d["Cliente"].fillna("").astype(str).str.strip()
-        d["CLIENTE_KEY"] = d["Cliente"].apply(normalize_text_key)
-
-        d = d.merge(cadastro, on="CLIENTE_KEY", how="left")
-        d["CADASTRO_ENCONTRADO"] = d["ORIGEM_MATCH"].notna()
-        d["UF"] = d["UF_CAD"].fillna("").astype(str).str.strip()
-        d["LOCALIZAÇÃO"] = d["LOCALIZACAO_CAD"].fillna("").astype(str).str.strip()
-        d["BAIRRO"] = d["BAIRRO_CAD"].fillna("").astype(str).str.strip()
-        d["CLASSIFICAÇÃO"] = d["CLASSIFICACAO_CAD"].apply(classificar_cliente)
-
-        manter = ["DATA2", "Valor total", "Valor custo", "Cliente", "UF", "LOCALIZAÇÃO", "BAIRRO", "CLASSIFICAÇÃO", "CADASTRO_ENCONTRADO"]
+        # Identificador da venda, quando disponível, distingue pedidos comerciais iguais.
+        # Não elimina pedidos diferentes só porque cliente, data e valores coincidem.
+        if {"Loja", "Nº"}.issubset(d.columns):
+            d = d.drop_duplicates()
+        d = vincular_clientes(d, cadastro)
+        manter = ["DATA2", "Valor total", "Valor custo", "Cliente", "UF", "LOCALIZAÇÃO", "BAIRRO", "CLASSIFICAÇÃO", "CADASTRO_ENCONTRADO", "ORIGEM_MATCH", "MOTIVO_PENDENCIA"]
         frames.append(d[manter].copy())
         meses_importados.add((ano_nome, mes_nome))
         arquivos_lidos.append(arq.name)
@@ -912,10 +1018,13 @@ df_base["Valor custo"] = df_base["Valor custo"].apply(parse_brl_number)
 for col in ["Cliente", "UF", "LOCALIZAÇÃO", "BAIRRO", "CLASSIFICAÇÃO"]:
     df_base[col] = df_base[col].fillna("").astype(str).str.strip()
 
-# Cadastro externo usado para enriquecer as vendas mensais a partir de agosto/2026.
+# Cadastro externo aplicado aos mensais e às lacunas do histórico.
 PASTA_DADOS = Path(".")
 df_cadastro_ext = carregar_cadastro_clientes_externo(PASTA_DADOS)
 df_mensal, meses_mensais, arquivos_mensais = carregar_vendas_mensais(PASTA_DADOS, df_cadastro_ext)
+# Preserva a regra de deduplicação histórica anterior à vinculação cadastral.
+df_base = df_base.drop_duplicates(subset=required_cols + colunas_documento(df_base)).copy()
+df_base = vincular_clientes(df_base, df_cadastro_ext, historico=True)
 
 if meses_mensais:
     # O arquivo mensal é autoritativo somente para seu mês, evitando duplicidade com base.xlsx.
@@ -926,8 +1035,7 @@ if meses_mensais:
 else:
     df = df_base[required_cols].copy()
 
-# Remove duplicidades exatas depois da consolidação.
-df = df.drop_duplicates()
+# Não deduplicar após o enriquecimento: pedidos distintos podem ter valores iguais.
 
 # Padroniza classificações equivalentes antes de qualquer indicador do dashboard.
 df["CLASSIFICAÇÃO"] = df["CLASSIFICAÇÃO"].apply(normalizar_classificacao_cliente)
@@ -957,11 +1065,11 @@ df["MARGEM_BRUTA_%"] = df.apply(
 # Clientes das vendas mensais que não foram localizados nem por Razão Social nem por Nome Fantasia.
 clientes_sem_cadastro = pd.DataFrame()
 if not df_mensal.empty and "CADASTRO_ENCONTRADO" in df_mensal.columns:
-    mask_sem_cad = ~df_mensal["CADASTRO_ENCONTRADO"].fillna(False)
+    mask_sem_cad = df_mensal["MOTIVO_PENDENCIA"].ne("")
     if mask_sem_cad.any():
         clientes_sem_cadastro = (
             df_mensal.loc[mask_sem_cad]
-            .groupby("Cliente", as_index=False)
+            .groupby(["Cliente", "MOTIVO_PENDENCIA"], as_index=False)
             .agg(FATURAMENTO=("Valor total", "sum"))
             .sort_values("FATURAMENTO", ascending=False)
         )
@@ -1015,8 +1123,8 @@ if _qtd_pend_total > 0:
 
         if not cad_nao_localizado.empty:
             qtd_cad = int(cad_nao_localizado["Cliente"].nunique())
-            st.markdown(f"**Não encontrados no cadastro · {qtd_cad}**")
-            st.caption("Clientes das vendas mensais sem correspondência por Razão Social ou Nome Fantasia.")
+            st.markdown(f"**Vinculações a revisar · {qtd_cad}**")
+            st.caption("CPF/CNPJ não localizado, nome ambíguo ou dados divergentes no cadastro. Nenhum vínculo incerto é escolhido arbitrariamente.")
             cad_show = cad_nao_localizado.copy()
             cad_show["FATURAMENTO"] = cad_show["FATURAMENTO"].apply(lambda x: f"R$ {format_brl(x)}")
             st.dataframe(cad_show, use_container_width=True, hide_index=True)

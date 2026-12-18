@@ -13,7 +13,7 @@ OUT.mkdir(exist_ok=True)
 # Executa somente definições puras, nunca a interface Streamlit.
 tree = ast.parse((ROOT / "Ind.py").read_text(encoding="utf-8-sig"))
 names = {"MESES_PT","MESES_LONG","MESES_ARQUIVO","INICIO_ARQUIVOS_MENSAIS","FAT_2024_MES"}
-funcs = {"normalize_col","normalize_product_key","parse_brl_number","safe_to_datetime","_to_ascii_lower","parse_mes_to_num","normalize_text_key","classificar_cliente","normalizar_classificacao_cliente","localizar_arquivo_cadastro_clientes","carregar_cadastro_clientes_externo","identificar_mes_ano_arquivo","carregar_vendas_mensais","identificar_mes_ano_arquivo_produtos","carregar_produtos_mensais"}
+funcs = {"normalize_col","normalize_product_key","parse_brl_number","safe_to_datetime","_to_ascii_lower","parse_mes_to_num","normalize_text_key","classificar_cliente","normalizar_classificacao_cliente","localizar_arquivo_cadastro_clientes","normalizar_documento","documentos_no_nome","chave_nome_cliente","colunas_documento","vincular_clientes","carregar_cadastro_clientes_externo","identificar_mes_ano_arquivo","carregar_vendas_mensais","identificar_mes_ano_arquivo_produtos","carregar_produtos_mensais"}
 nodes = [n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in funcs) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in names for t in n.targets))]
 exec(compile(ast.Module(body=nodes,type_ignores=[]),"Ind.py","exec"),globals())
 def read(sheet):
@@ -23,17 +23,22 @@ def read(sheet):
 def write(d,name):
     d.to_csv(OUT/name,index=False,float_format="%.2f")
 cols=["DATA2","Valor total","Valor custo","Cliente","UF","LOCALIZAÇÃO","BAIRRO","CLASSIFICAÇÃO"]
-v=read("RELATÓRIO DE VENDAS")[cols].copy()
+v=read("RELATÓRIO DE VENDAS").copy()
 v["DATA2"]=safe_to_datetime(v["DATA2"])
 v=v[v.DATA2.notna()].copy()
 for c in cols[1:3]: v[c]=v[c].apply(parse_brl_number)
 for c in cols[3:]: v[c]=v[c].fillna("").astype(str).str.strip()
-m, periods, files=carregar_vendas_mensais(ROOT,carregar_cadastro_clientes_externo(ROOT))
+cad=carregar_cadastro_clientes_externo(ROOT)
+v=v.drop_duplicates(subset=cols+colunas_documento(v)).copy()
+v=vincular_clientes(v,cad,historico=True)
+m, periods, files=carregar_vendas_mensais(ROOT,cad)
 if periods:
     v=v.loc[[k not in periods for k in zip(v.DATA2.dt.year,v.DATA2.dt.month)]]
-    v=pd.concat([v,m[cols]],ignore_index=True)
-v=v.drop_duplicates().copy()
+    v=pd.concat([v[cols],m[cols]],ignore_index=True)
+v=v[cols].copy()
 v["CLASSIFICAÇÃO"]=v["CLASSIFICAÇÃO"].apply(normalizar_classificacao_cliente)
+# Mesma regra gerencial usada pelo dashboard.
+v.loc[v["Cliente"].apply(normalize_text_key).str.contains(r"\bMERCADO\s+LIVRE\b",regex=True,na=False),"UF"]="MERCADO LIVRE"
 v["mes"]=v.DATA2.dt.strftime("%Y-%m")
 v["dia"]=v.DATA2.dt.strftime("%Y-%m-%d")
 def agg(d,keys,value,cost):
@@ -70,5 +75,5 @@ for mes,d in p.groupby("mes"):
     q=d.groupby(["Produto","CATEGORIA","GRUPO"],dropna=False).Quantidade.sum().reset_index()
     write(a.merge(q,on=["Produto","CATEGORIA","GRUPO"]),f"produtos_{mes}.csv")
 write(agg(p,["mes","CATEGORIA","GRUPO"],"Valor total","Custo total"),"linhas.csv")
-(OUT/"indice.json").write_text(json.dumps({"atualizado_utc":datetime.now(timezone.utc).isoformat(),"fontes_vendas":["base.xlsx"]+files,"fontes_produtos":["base.xlsx"]+pf,"arquivos":sorted(x.name for x in OUT.glob("*") if x.name!="indice.json"),"regra":"Vendas: competência mensal substitui histórico, duplicidades exatas removidas; produtos são base separada."},ensure_ascii=False,indent=2),encoding="utf-8")
+(OUT/"indice.json").write_text(json.dumps({"atualizado_utc":datetime.now(timezone.utc).isoformat(),"fontes_vendas":["base.xlsx"]+files,"fontes_produtos":["base.xlsx"]+pf,"arquivos":sorted(x.name for x in OUT.glob("*") if x.name!="indice.json"),"regra":"Vendas: competência mensal substitui histórico, duplicidades históricas removidas antes da vinculação; pedidos mensais distintos preservados; vínculo prioritário por CPF/CNPJ, nome exato único na ausência de documento; produtos são base separada."},ensure_ascii=False,indent=2),encoding="utf-8")
 print(summary.to_string(index=False))
