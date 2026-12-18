@@ -1177,7 +1177,7 @@ df_f = df_ano[(df_ano["DATA2"].dt.date >= d_ini) & (df_ano["DATA2"].dt.date <= d
 # meses selecionados no período (para filtrar BASE DE PRODUTOS por MÊS)
 meses_sel = sorted(df_f["MES_NUM"].dropna().unique().tolist())
 
-tab_visao, tab_geo, tab_clientes, tab_class, tab_prod = st.tabs(["Visão Geral", "Geografia", "Clientes", "Classificações", "Produtos"])
+tab_visao, tab_geo, tab_clientes, tab_class, tab_prod, tab_inteligencia = st.tabs(["Visão Geral", "Geografia", "Clientes", "Classificações", "Produtos", "Detalhamento e Inteligência Comercial"])
 
 with tab_visao:
     # =============================
@@ -2227,3 +2227,9 @@ with tab_prod:
 
 
     # =============================
+
+
+with tab_inteligencia:
+    from inteligencia_comercial import render_inteligencia
+    render_inteligencia(st, go, px, PASTA_DADOS, normalizar_documento, documentos_no_nome,
+                         vincular_clientes, df_cadastro_ext, df, ano_sel)
